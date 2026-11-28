@@ -40,8 +40,11 @@ impl IdentityConfig {
     pub fn from_section(section: &Section) -> Self {
         let mut config = Self::default();
         config.omcc_version = match section.option("omcc_version") {
-            Some("0x86") => 0x86,
-            _ => 0xb0,
+            Some(value) => {
+                let s = value.trim_start_matches("0x").trim_start_matches("0X");
+                u8::from_str_radix(s, 16).unwrap_or(0xb0)
+            }
+            None => 0xb0,
         };
         config.disable_enhanced_security = section.option("disable_enhanced_security") == Some("1");
         if let Some(value) = section
