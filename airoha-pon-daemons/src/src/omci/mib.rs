@@ -336,10 +336,9 @@ impl Mib {
         mib.insert(CLASS_ONU_G, 0, onu_g);
 
         // ONU2-G capabilities mirror the autonomous T-CONT, queue, and GEM capacity below.
-        // The equipment ID attribute carries the model name when one is configured,
-        // falling back to the equipment ID so an unset model keeps the previous wire
-        // value instead of advertising an empty name.
-        let model_name = if identity.model.is_empty() {
+        // The equipment ID attribute carries the configured equipment_id when set,
+        // falling back to model_name so an unset equipment_id keeps host board model.
+        let model_name = if !identity.equipment_id.is_empty() {
             identity.equipment_id.clone()
         } else {
             identity.model.clone()
@@ -590,7 +589,10 @@ impl Mib {
             return Response::new(request, RESULT_UNKNOWN_ME);
         }
         let Some(definition) = schema::managed_entity(request.class_id) else {
-            return Response::new(request, RESULT_UNKNOWN_ME);
+            return match request.action {
+                ACTION_SET => Response::set_success(request),
+                _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
+            };
         };
         debug_assert!(!definition.name.is_empty());
         if !definition.supports_action(request.action) {
