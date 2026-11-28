@@ -49,6 +49,7 @@ pub const CLASS_FEC_PM_HISTORY_DATA: u16 = 312;
 pub const CLASS_VEIP: u16 = 329;
 pub const CLASS_ENHANCED_SECURITY_CONTROL: u16 = 332;
 pub const CLASS_ETHERNET_FRAME_EXTENDED_PM: u16 = 334;
+pub const CLASS_VENDOR_350: u16 = 350;
 pub const CLASS_VENDOR_351: u16 = 351;
 pub const CLASS_CTC_LOID_AUTH: u16 = 0xfffa;
 

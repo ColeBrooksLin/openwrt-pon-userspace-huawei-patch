@@ -33,7 +33,7 @@ pub use super::schema::{
     CLASS_ONU_G, CLASS_ONU_POWER_SHEDDING, CLASS_PPTP_ETHERNET_UNI, CLASS_PRIORITY_QUEUE,
     CLASS_SOFTWARE_IMAGE, CLASS_TCONT, CLASS_THRESHOLD_DATA_1, CLASS_THRESHOLD_DATA_2,
     CLASS_TRAFFIC_DESCRIPTOR, CLASS_TRAFFIC_SCHEDULER, CLASS_UNI_G, CLASS_VEIP, CLASS_VENDOR_247,
-    CLASS_VENDOR_351, CLASS_VLAN_TAGGING_FILTER,
+    CLASS_VENDOR_350, CLASS_VENDOR_351, CLASS_VLAN_TAGGING_FILTER,
 };
 
 const TCONT_COUNT: u16 = 16;
@@ -509,6 +509,39 @@ impl Mib {
                     let dummy = [0u8; 32];
                     let cap = request.get_value_capacity();
                     if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
+                        resp
+                    } else {
+                        Response::new(request, RESULT_SUCCESS)
+                    }
+                }
+                _ => Response::new(request, RESULT_SUCCESS),
+            };
+        }
+        if request.class_id == CLASS_VENDOR_350 {
+            /* FAKE_OK: Class 350 Huawei Image Mode (hwprivatedata3).
+             * Huawei OLT queries mask 0x0200 (Attribute 7: Image Mode, 1 byte = 0x01 dual image).
+             * Responding with RESULT_UNKNOWN_ME causes Huawei XG-PON OLT to deactivate ONU (PLOAM 0x05)
+             * after 3 retries. */
+            return match request.action {
+                ACTION_SET => Response::set_success(request),
+                ACTION_GET | ACTION_GET_CURRENT_DATA => {
+                    if request.attribute_mask == 0x0200 {
+                        if let Ok(resp) = Response::get_success(request, 0x0200, &[1u8]) {
+                            return resp;
+                        }
+                    }
+                    let mut vals = Vec::new();
+                    for idx in 1..=16 {
+                        let bit = 1u16 << (16 - idx);
+                        if request.attribute_mask & bit != 0 {
+                            if bit == 0x0200 {
+                                vals.push(1u8);
+                            } else {
+                                vals.push(0u8);
+                            }
+                        }
+                    }
+                    if let Ok(resp) = Response::get_success(request, request.attribute_mask, &vals) {
                         resp
                     } else {
                         Response::new(request, RESULT_SUCCESS)
