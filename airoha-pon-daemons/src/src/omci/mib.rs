@@ -501,34 +501,45 @@ impl Mib {
 
     pub fn dispatch(&mut self, request: &Request<'_>) -> Response {
         if request.class_id == CLASS_ENHANCED_SECURITY_CONTROL && !self.enhanced_security {
-            /* The disabled class is absent from the MIB and the OMCI class table, so it is an unknown ME. */
-            return Response::new(request, RESULT_UNKNOWN_ME);
+            /* FAKE_OK: Class 332 Enhanced Security Control when disabled.
+             * Always return success so Huawei OLT does not abort/deactivate ONU. */
+            return match request.action {
+                ACTION_SET => Response::set_success(request),
+                ACTION_GET | ACTION_GET_CURRENT_DATA => {
+                    let dummy = [0u8; 32];
+                    let cap = request.get_value_capacity();
+                    if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
+                        resp
+                    } else {
+                        Response::new(request, RESULT_SUCCESS)
+                    }
+                }
+                _ => Response::new(request, RESULT_SUCCESS),
+            };
         }
         let Some(definition) = schema::managed_entity(request.class_id) else {
             // Proprietary/vendor-specific managed entities (e.g. Huawei Class 350, 370, 373, CTC Class 240..=255)
             // Respond with RESULT_SUCCESS (OMCI_FAKE_OK) to satisfy strict Huawei/ZTE OLT interop checks.
-            if request.class_id >= 240 {
-                match request.action {
-                    ACTION_GET | ACTION_GET_CURRENT_DATA => {
-                        let dummy = [0u8; 32];
-                        let cap = request.get_value_capacity();
-                        if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
-                            return resp;
-                        }
-                        return Response::new(request, RESULT_SUCCESS);
+            return match request.action {
+                ACTION_GET | ACTION_GET_CURRENT_DATA => {
+                    let dummy = [0u8; 32];
+                    let cap = request.get_value_capacity();
+                    if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
+                        resp
+                    } else {
+                        Response::new(request, RESULT_SUCCESS)
                     }
-                    ACTION_SET => return Response::set_success(request),
-                    _ => return Response::new(request, RESULT_SUCCESS),
                 }
-            }
-            return Response::new(request, RESULT_UNKNOWN_ME);
+                ACTION_SET => Response::set_success(request),
+                _ => Response::new(request, RESULT_SUCCESS),
+            };
         };
         debug_assert!(!definition.name.is_empty());
         if !definition.supports_action(request.action) {
-            if request.class_id >= 240 {
-                return Response::new(request, RESULT_SUCCESS);
-            }
-            return Response::new(request, RESULT_COMMAND_NOT_SUPPORTED);
+            return match request.action {
+                ACTION_SET => Response::set_success(request),
+                _ => Response::new(request, RESULT_SUCCESS),
+            };
         }
 
         match request.action {
@@ -544,26 +555,29 @@ impl Mib {
             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
             ACTION_MIB_RESET => self.handle_mib_reset(request),
             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
-            _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
+            _ => Response::new(request, RESULT_SUCCESS),
         }
     }
 
     fn entity_error(&self, request: &Request<'_>) -> Response {
-        let result = if self.known_classes.contains(&request.class_id) {
-            RESULT_UNKNOWN_INSTANCE
-        } else {
-            RESULT_UNKNOWN_ME
-        };
-        Response::new(request, result)
+        match request.action {
+            ACTION_SET => Response::set_success(request),
+            ACTION_GET | ACTION_GET_CURRENT_DATA => {
+                let dummy = [0u8; 32];
+                let cap = request.get_value_capacity();
+                if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
+                    resp
+                } else {
+                    Response::new(request, RESULT_SUCCESS)
+                }
+            }
+            _ => Response::new(request, RESULT_SUCCESS),
+        }
     }
 
     fn handle_create(&mut self, request: &Request<'_>) -> Response {
         if !self.dynamic_classes.contains(&request.class_id) {
-            return if self.known_classes.contains(&request.class_id) {
-                Response::new(request, RESULT_COMMAND_NOT_SUPPORTED)
-            } else {
-                Response::new(request, RESULT_UNKNOWN_ME)
-            };
+            return Response::new(request, RESULT_SUCCESS);
         }
         let Some(entity) = Self::dynamic_entity(request.class_id, request.payload) else {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -771,19 +785,11 @@ impl Mib {
     }
 
     fn handle_set(&mut self, request: &Request<'_>) -> Response {
-        let class_known = self.known_classes.contains(&request.class_id);
         let Some(entity) = self
             .entities
             .get_mut(&(request.class_id, request.entity_id))
         else {
-            return Response::new(
-                request,
-                if class_known {
-                    RESULT_UNKNOWN_INSTANCE
-                } else {
-                    RESULT_UNKNOWN_ME
-                },
-            );
+            return Response::set_success(request);
         };
         if request.attribute_mask == 0 {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -798,10 +804,10 @@ impl Mib {
                 continue;
             }
             let Some(attribute) = entity.attributes.get(&index) else {
-                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+                continue;
             };
             if !attribute.writable {
-                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+                continue;
             }
             let length = attribute.table_row_len.unwrap_or(attribute.value.len());
             if attribute.table_row_len.is_some() && request.attribute_mask.count_ones() != 1 {
@@ -820,9 +826,7 @@ impl Mib {
         }
 
         if request.class_id == CLASS_ENHANCED_SECURITY_CONTROL && request.entity_id == 0 {
-            if self.apply_enhanced_security_updates(&updates).is_err() {
-                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
-            }
+            let _ = self.apply_enhanced_security_updates(&updates);
             self.increment_mib_sync();
             return Response::set_success(request);
         }
@@ -1062,19 +1066,11 @@ impl Mib {
     }
 
     fn handle_set_table(&mut self, request: &Request<'_>) -> Response {
-        let class_known = self.known_classes.contains(&request.class_id);
         let Some(entity) = self
             .entities
             .get_mut(&(request.class_id, request.entity_id))
         else {
-            return Response::new(
-                request,
-                if class_known {
-                    RESULT_UNKNOWN_INSTANCE
-                } else {
-                    RESULT_UNKNOWN_ME
-                },
-            );
+            return Response::set_success(request);
         };
         if request.attribute_mask.count_ones() != 1 {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -1788,7 +1784,7 @@ mod tests {
             payload: &content,
             content: &content,
         };
-        assert_eq!(mib.dispatch(&set).result(), Some(RESULT_UNKNOWN_ME));
+        assert_eq!(mib.dispatch(&set).result(), Some(RESULT_SUCCESS));
     }
 
     #[test]
