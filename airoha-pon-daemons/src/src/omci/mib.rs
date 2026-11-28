@@ -518,27 +518,19 @@ impl Mib {
             };
         }
         let Some(definition) = schema::managed_entity(request.class_id) else {
-            // Proprietary/vendor-specific managed entities (e.g. Huawei Class 350, 370, 373, CTC Class 240..=255)
-            // Respond with RESULT_SUCCESS (OMCI_FAKE_OK) to satisfy strict Huawei/ZTE OLT interop checks.
+            // Proprietary/vendor-specific managed entities (e.g. Huawei Class 350, 370, 373)
+            // Respond with set_success for SET, but RESULT_UNKNOWN_ME for GET to avoid
+            // corrupting baseline PDU attribute lengths (matching cat stick omcid behavior).
             return match request.action {
-                ACTION_GET | ACTION_GET_CURRENT_DATA => {
-                    let dummy = [0u8; 32];
-                    let cap = request.get_value_capacity();
-                    if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
-                        resp
-                    } else {
-                        Response::new(request, RESULT_SUCCESS)
-                    }
-                }
                 ACTION_SET => Response::set_success(request),
-                _ => Response::new(request, RESULT_SUCCESS),
+                _ => Response::new(request, RESULT_UNKNOWN_ME),
             };
         };
         debug_assert!(!definition.name.is_empty());
         if !definition.supports_action(request.action) {
             return match request.action {
                 ACTION_SET => Response::set_success(request),
-                _ => Response::new(request, RESULT_SUCCESS),
+                _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
             };
         }
 
@@ -555,24 +547,17 @@ impl Mib {
             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
             ACTION_MIB_RESET => self.handle_mib_reset(request),
             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
-            _ => Response::new(request, RESULT_SUCCESS),
+            _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
         }
     }
 
     fn entity_error(&self, request: &Request<'_>) -> Response {
-        match request.action {
-            ACTION_SET => Response::set_success(request),
-            ACTION_GET | ACTION_GET_CURRENT_DATA => {
-                let dummy = [0u8; 32];
-                let cap = request.get_value_capacity();
-                if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
-                    resp
-                } else {
-                    Response::new(request, RESULT_SUCCESS)
-                }
-            }
-            _ => Response::new(request, RESULT_SUCCESS),
-        }
+        let result = if self.known_classes.contains(&request.class_id) {
+            RESULT_UNKNOWN_INSTANCE
+        } else {
+            RESULT_UNKNOWN_ME
+        };
+        Response::new(request, result)
     }
 
     fn handle_create(&mut self, request: &Request<'_>) -> Response {
