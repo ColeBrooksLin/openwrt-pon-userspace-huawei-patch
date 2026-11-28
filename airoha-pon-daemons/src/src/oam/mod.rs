@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::runtime::{parent_interface_mac, parent_xpon_attribute};
+use crate::runtime::{active_serial, parent_interface_mac, parent_xpon_attribute, HostIdentity};
 use crate::transport::{line_is_down, PacketSocket, PACKET_OUTGOING};
 
 use self::control::{start_server, StatusHub};
@@ -27,13 +27,23 @@ const RECEIVE_BUFFER_LEN: usize = 2048;
 
 pub use self::config::OamConfig;
 
-pub fn run_agent(
-    interface: &str,
-    mut config: OamConfig,
-    control_socket: &Path,
-) -> io::Result<()> {
+pub fn run_agent(interface: &str, mut config: OamConfig, control_socket: &Path) -> io::Result<()> {
     let source_mac = parent_interface_mac(interface)?;
-    config.active_serial_number = active_serial_number(interface)?;
+    /*
+     * The vendor code follows the serial number the line registers with. A
+     * driver that cannot report one leaves the identity at its own default
+     * instead of stopping the agent.
+     */
+    let serial = match active_serial(interface) {
+        Ok(serial) => serial,
+        Err(error) => {
+            println!("Cannot read the active PON serial number: {error}");
+            None
+        }
+    };
+    let mut serial = serial;
+    let host = HostIdentity::detect();
+    config.adopt_system_identity(&host, serial.as_ref());
     let socket = PacketSocket::open(interface)?;
     let service_ready = parent_xpon_attribute(interface, "service_ready")?;
     publish_service_ready(service_ready.as_deref(), false);
@@ -57,6 +67,22 @@ pub fn run_agent(
     );
 
     loop {
+        /*
+         * The driver latches the registration identity when the line opens,
+         * which can be after this agent starts: until the serial number is
+         * there, the vendor code cannot be taken from it, so the identity is
+         * adopted again as soon as it appears.
+         */
+        if serial.is_none() {
+            if let Ok(Some(found)) = active_serial(interface) {
+                serial = Some(found);
+                config.adopt_system_identity(&host, serial.as_ref());
+                println!(
+                    "OAM identity: serial number latched, vendor_id={}",
+                    String::from_utf8_lossy(&config.vendor_id)
+                );
+            }
+        }
         let received = match socket.receive(&mut receive_buffer) {
             Ok(frame) => frame,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -156,30 +182,6 @@ pub fn run_agent(
             status.record_tx();
         }
     }
-}
-
-fn active_serial_number(interface: &str) -> io::Result<Option<[u8; 8]>> {
-    let Some(path) = parent_xpon_attribute(interface, "active_serial_number")? else {
-        return Ok(None);
-    };
-    let text = fs::read_to_string(path)?;
-    let text = text.trim();
-    if text == "none" {
-        return Ok(None);
-    }
-    if text.len() != 16 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "active PON serial number must contain 16 hexadecimal digits",
-        ));
-    }
-    let serial = u64::from_str_radix(text, 16).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "active PON serial number contains a non-hex digit",
-        )
-    })?;
-    Ok(Some(serial.to_be_bytes()))
 }
 
 fn publish_service_ready(path: Option<&Path>, ready: bool) {

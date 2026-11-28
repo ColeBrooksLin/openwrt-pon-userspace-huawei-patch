@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::config::{fixed_width, IdentityConfig};
+use super::config::{
+    fixed_width, CarrierProfile, IdentityConfig, ONU_TX_POWER_CONTROL_NONE,
+};
 use super::protocol::{
     attribute_bit, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
     ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT, ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT,
@@ -21,6 +23,7 @@ use super::security;
 #[allow(unused_imports)]
 pub use super::schema::{
     CLASS_ANI_G, CLASS_CARDHOLDER, CLASS_CIRCUIT_PACK, CLASS_CTC_LOID_AUTH,
+    CLASS_CTC_ONU_CAPABILITY, CLASS_CUC_ONU_CAPABILITY,
     CLASS_ENHANCED_SECURITY_CONTROL, CLASS_ETHERNET_FRAME_EXTENDED_PM,
     CLASS_ETHERNET_PM_HISTORY_DATA, CLASS_ETHERNET_PM_HISTORY_DATA_2,
     CLASS_ETHERNET_PM_HISTORY_DATA_3, CLASS_EXTENDED_VLAN_TAGGING, CLASS_FEC_PM_HISTORY_DATA,
@@ -33,7 +36,7 @@ pub use super::schema::{
     CLASS_ONU_G, CLASS_ONU_POWER_SHEDDING, CLASS_PPTP_ETHERNET_UNI, CLASS_PRIORITY_QUEUE,
     CLASS_SOFTWARE_IMAGE, CLASS_TCONT, CLASS_THRESHOLD_DATA_1, CLASS_THRESHOLD_DATA_2,
     CLASS_TRAFFIC_DESCRIPTOR, CLASS_TRAFFIC_SCHEDULER, CLASS_UNI_G, CLASS_VEIP, CLASS_VENDOR_247,
-    CLASS_VENDOR_350, CLASS_VENDOR_351, CLASS_VLAN_TAGGING_FILTER,
+    CLASS_VENDOR_351, CLASS_VLAN_TAGGING_FILTER,
 };
 
 const TCONT_COUNT: u16 = 16;
@@ -195,16 +198,29 @@ fn mac_bridge_port_filter_preassign_entity() -> ManagedEntity {
         .expect("filter preassign schema is registered")
 }
 
-fn omci_capability_entity(enhanced_security: bool) -> ManagedEntity {
+/// Whether a class is one of the carrier ONU capability MEs.
+fn is_onu_capability(class_id: u16) -> bool {
+    class_id == CLASS_CTC_ONU_CAPABILITY || class_id == CLASS_CUC_ONU_CAPABILITY
+}
+
+fn omci_capability_entity(
+    enhanced_security: bool,
+    ctc_loid_auth: bool,
+    carrier: CarrierProfile,
+) -> ManagedEntity {
     let mut entity = entity_from_definition(CLASS_OMCI, None).expect("OMCI schema is registered");
     let class_table = entity.attributes.get_mut(&1).expect("OMCI class table");
     /*
      * Class 351 lies in the vendor-specific range 350..399. Huawei OLTs create it without
-     * checking this table; advertising it could invite another vendor's layout.
+     * checking this table; advertising it could invite another vendor's layout. The CTC LOID
+     * class is advertised only when the line has a LOID to look up.
      */
     for definition in schema::MANAGED_ENTITIES.iter().filter(|definition| {
         (enhanced_security || definition.class_id != CLASS_ENHANCED_SECURITY_CONTROL)
             && definition.class_id != CLASS_VENDOR_351
+            && (ctc_loid_auth || definition.class_id != CLASS_CTC_LOID_AUTH)
+            && (!is_onu_capability(definition.class_id)
+                || carrier.advertises(definition.class_id))
     }) {
         let row = definition.class_id.to_be_bytes().to_vec();
         class_table.table_rows.insert(row.clone(), row);
@@ -232,6 +248,10 @@ pub struct Mib {
     table_snapshot: Option<TableSnapshot>,
     upload_snapshot: Vec<UploadRecord>,
     onu_serial: [u8; 8],
+    /// Whether ONU-G attribute 1 follows the serial number instead of the
+    /// configuration, so a serial number latched at line open still names the
+    /// vendor on the wire.
+    vendor_id_follows_serial: bool,
     pending_master_session_key: Option<[u8; 16]>,
     attribute_value_changes: Vec<AttributeValueChange>,
     enhanced_security: bool,
@@ -268,6 +288,7 @@ impl Mib {
             table_snapshot: None,
             upload_snapshot: Vec::new(),
             onu_serial,
+            vendor_id_follows_serial: !identity.vendor_id_configured,
             pending_master_session_key: None,
             attribute_value_changes: Vec::new(),
             enhanced_security: !identity.disable_enhanced_security,
@@ -315,10 +336,26 @@ impl Mib {
         mib.insert(CLASS_ONU_G, 0, onu_g);
 
         // ONU2-G capabilities mirror the autonomous T-CONT, queue, and GEM capacity below.
+        // The equipment ID attribute carries the model name when one is configured,
+        // falling back to the equipment ID so an unset model keeps the previous wire
+        // value instead of advertising an empty name.
+        let model_name = if identity.model.is_empty() {
+            identity.equipment_id.clone()
+        } else {
+            identity.model.clone()
+        };
+        /*
+         * Attribute 3 is the vendor product code, a vendor-specific product
+         * identifier that has nothing to say about the ONU class. The class
+         * travels in the carrier ONU capability ME below, which is the entity an
+         * OLT reads to tell an SFU from an HGU; writing it here instead leaves
+         * the OLT with whatever template it had.
+         */
+        let vendor_product_code = 0u16.to_be_bytes();
         let onu2_g = ManagedEntity::default()
-            .read_only(1, fixed_width(&identity.equipment_id, 20))
+            .read_only(1, fixed_width(&model_name, 20))
             .read_only(2, vec![identity.omcc_version])
-            .read_only(3, vec![0, 0])
+            .read_only(3, vendor_product_code.to_vec())
             .read_only(4, vec![1])
             .read_write(5, vec![1])
             .read_only(6, TOTAL_PRIORITY_QUEUE_COUNT.to_be_bytes().to_vec())
@@ -375,12 +412,36 @@ impl Mib {
                 .read_only(12, vec![0]),
         );
 
-        let ctc_auth = ManagedEntity::default()
-            .read_only(1, fixed_width(&identity.operator_id, 4))
-            .read_only(2, fixed_width(&identity.loid, 24))
-            .read_only(3, fixed_width(&identity.loid_password, 12))
-            .read_write(4, vec![0]);
-        mib.insert(CLASS_CTC_LOID_AUTH, 0, ctc_auth);
+        /*
+         * The carrier capability ME is where an OLT learns the ONU class, so a
+         * line that names its operator offers that operator's ME and no other.
+         * An operator without one - China Mobile, in every reference available
+         * here - keeps the standard MIB rather than claiming a class it has no
+         * way to report.
+         */
+        for capability in identity.carrier.capabilities() {
+            let capability_me = ManagedEntity::default()
+                .read_only(1, fixed_width(capability.operator_id, 4))
+                .read_only(2, vec![identity.spec_version_for(capability)])
+                .read_only(3, vec![identity.onu_type])
+                .read_only(4, vec![ONU_TX_POWER_CONTROL_NONE]);
+            mib.insert(capability.class_id, 0, capability_me);
+        }
+
+        /*
+         * Only offer CTC LOID authentication when there is a LOID to look up.
+         * An all-zero LOID cannot resolve on any OLT: it answers status 2,
+         * loid-not-found, and deactivates a line that would otherwise have been
+         * accepted on its registration ID.
+         */
+        if identity.advertise_ctc_loid_auth() {
+            let ctc_auth = ManagedEntity::default()
+                .read_only(1, fixed_width(&identity.operator_id, 4))
+                .read_only(2, fixed_width(&identity.loid, 24))
+                .read_only(3, fixed_width(&identity.loid_password, 12))
+                .read_write(4, vec![0]);
+            mib.insert(CLASS_CTC_LOID_AUTH, 0, ctc_auth);
+        }
 
         if !identity.disable_enhanced_security {
             /* Class 332 negotiates cryptographic capabilities and key length for each O5 epoch. */
@@ -479,7 +540,11 @@ impl Mib {
         mib.insert(
             CLASS_OMCI,
             0,
-            omci_capability_entity(!identity.disable_enhanced_security),
+            omci_capability_entity(
+                !identity.disable_enhanced_security,
+                identity.advertise_ctc_loid_auth(),
+                identity.carrier,
+            ),
         );
 
         for definition in schema::MANAGED_ENTITIES {
@@ -501,37 +566,35 @@ impl Mib {
 
     pub fn dispatch(&mut self, request: &Request<'_>) -> Response {
         if request.class_id == CLASS_ENHANCED_SECURITY_CONTROL && !self.enhanced_security {
-            /* FAKE_OK: Class 332 Enhanced Security Control when disabled.
-             * Always return success so Huawei OLT does not abort/deactivate ONU. */
-            return match request.action {
-                ACTION_SET => Response::set_success(request),
-                ACTION_GET | ACTION_GET_CURRENT_DATA => {
-                    let dummy = [0u8; 32];
-                    let cap = request.get_value_capacity();
-                    if let Ok(resp) = Response::get_success(request, request.attribute_mask, &dummy[..dummy.len().min(cap)]) {
-                        resp
-                    } else {
-                        Response::new(request, RESULT_SUCCESS)
-                    }
-                }
-                _ => Response::new(request, RESULT_SUCCESS),
-            };
+            /* The disabled class is absent from the MIB and the OMCI class table, so it is an unknown ME. */
+            return Response::new(request, RESULT_UNKNOWN_ME);
+        }
+        if request.class_id == CLASS_CTC_LOID_AUTH
+            && !self.entities.contains_key(&(CLASS_CTC_LOID_AUTH, 0))
+        {
+            /*
+             * The class is offered only when the line has a LOID to look up. Without its
+             * instance it is absent from the MIB and the OMCI class table, so the OLT has
+             * to see an unknown ME rather than an instance that happens to be missing.
+             */
+            return Response::new(request, RESULT_UNKNOWN_ME);
+        }
+        if is_onu_capability(request.class_id)
+            && !self.entities.contains_key(&(request.class_id, 0))
+        {
+            /*
+             * Same rule for the carrier capability MEs: a line offers its own
+             * carrier's class only, and an OLT that asks for another carrier's
+             * must see an unknown ME rather than an empty instance.
+             */
+            return Response::new(request, RESULT_UNKNOWN_ME);
         }
         let Some(definition) = schema::managed_entity(request.class_id) else {
-            // Proprietary/vendor-specific managed entities (e.g. Huawei Class 350, 370, 373)
-            // Respond with set_success for SET, but RESULT_COMMAND_NOT_SUPPORTED for GET
-            // matching cat stick (MA5671A) omcid behavior ("Managed Entity class id not supported").
-            return match request.action {
-                ACTION_SET => Response::set_success(request),
-                _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
-            };
+            return Response::new(request, RESULT_UNKNOWN_ME);
         };
         debug_assert!(!definition.name.is_empty());
         if !definition.supports_action(request.action) {
-            return match request.action {
-                ACTION_SET => Response::set_success(request),
-                _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
-            };
+            return Response::new(request, RESULT_COMMAND_NOT_SUPPORTED);
         }
 
         match request.action {
@@ -555,14 +618,18 @@ impl Mib {
         let result = if self.known_classes.contains(&request.class_id) {
             RESULT_UNKNOWN_INSTANCE
         } else {
-            RESULT_COMMAND_NOT_SUPPORTED
+            RESULT_UNKNOWN_ME
         };
         Response::new(request, result)
     }
 
     fn handle_create(&mut self, request: &Request<'_>) -> Response {
         if !self.dynamic_classes.contains(&request.class_id) {
-            return Response::new(request, RESULT_SUCCESS);
+            return if self.known_classes.contains(&request.class_id) {
+                Response::new(request, RESULT_COMMAND_NOT_SUPPORTED)
+            } else {
+                Response::new(request, RESULT_UNKNOWN_ME)
+            };
         }
         let Some(entity) = Self::dynamic_entity(request.class_id, request.payload) else {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -627,7 +694,15 @@ impl Mib {
             return Response::new(request, RESULT_PARAMETER_ERROR);
         }
 
-        let sequence = u16::from_be_bytes([request.content[0], request.content[1]]) as usize;
+        /*
+         * An extended frame can declare a payload of just two bytes, which leaves
+         * the content empty. Indexing it directly panics and takes the OMCI agent
+         * down with it, so a missing sequence is a request error instead.
+         */
+        let Some(sequence) = request.content.get(0..2).and_then(be_u16) else {
+            return Response::new(request, RESULT_PARAMETER_ERROR);
+        };
+        let sequence = sequence as usize;
         let capacity = request.get_next_value_capacity();
         let start = sequence * capacity;
         if start >= snapshot.bytes.len() && !snapshot.bytes.is_empty() {
@@ -770,11 +845,19 @@ impl Mib {
     }
 
     fn handle_set(&mut self, request: &Request<'_>) -> Response {
+        let class_known = self.known_classes.contains(&request.class_id);
         let Some(entity) = self
             .entities
             .get_mut(&(request.class_id, request.entity_id))
         else {
-            return Response::set_success(request);
+            return Response::new(
+                request,
+                if class_known {
+                    RESULT_UNKNOWN_INSTANCE
+                } else {
+                    RESULT_UNKNOWN_ME
+                },
+            );
         };
         if request.attribute_mask == 0 {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -789,10 +872,10 @@ impl Mib {
                 continue;
             }
             let Some(attribute) = entity.attributes.get(&index) else {
-                continue;
+                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
             };
             if !attribute.writable {
-                continue;
+                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
             }
             let length = attribute.table_row_len.unwrap_or(attribute.value.len());
             if attribute.table_row_len.is_some() && request.attribute_mask.count_ones() != 1 {
@@ -811,7 +894,9 @@ impl Mib {
         }
 
         if request.class_id == CLASS_ENHANCED_SECURITY_CONTROL && request.entity_id == 0 {
-            let _ = self.apply_enhanced_security_updates(&updates);
+            if self.apply_enhanced_security_updates(&updates).is_err() {
+                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+            }
             self.increment_mib_sync();
             return Response::set_success(request);
         }
@@ -1031,13 +1116,29 @@ impl Mib {
 
     pub fn set_onu_serial(&mut self, serial: [u8; 8]) {
         self.onu_serial = serial;
-        /* ONU-G attribute 3 and Class 332 use the same active PLOAM serial number. */
+        /*
+         * ONU-G attributes 1 and 3 and Class 332 describe the same
+         * registration: attribute 3 is the serial number, attribute 1 its
+         * vendor bytes. The driver only latches that identity when the line
+         * opens, which is after this agent starts, so a vendor ID taken from
+         * the serial number is refreshed together with it instead of staying
+         * at the value that was there when the MIB was built.
+         */
+        let vendor_id = self.vendor_id_follows_serial.then(|| serial[..4].to_vec());
         for entities in [&mut self.entities, &mut self.autonomous_defaults] {
             if let Some(attribute) = entities
                 .get_mut(&(CLASS_ONU_G, 0))
                 .and_then(|entity| entity.attributes.get_mut(&3))
             {
                 attribute.value = serial.to_vec();
+            }
+            if let Some(vendor_id) = vendor_id.as_ref() {
+                if let Some(attribute) = entities
+                    .get_mut(&(CLASS_ONU_G, 0))
+                    .and_then(|entity| entity.attributes.get_mut(&1))
+                {
+                    attribute.value = vendor_id.clone();
+                }
             }
         }
     }
@@ -1051,11 +1152,19 @@ impl Mib {
     }
 
     fn handle_set_table(&mut self, request: &Request<'_>) -> Response {
+        let class_known = self.known_classes.contains(&request.class_id);
         let Some(entity) = self
             .entities
             .get_mut(&(request.class_id, request.entity_id))
         else {
-            return Response::set_success(request);
+            return Response::new(
+                request,
+                if class_known {
+                    RESULT_UNKNOWN_INSTANCE
+                } else {
+                    RESULT_UNKNOWN_ME
+                },
+            );
         };
         if request.attribute_mask.count_ones() != 1 {
             return Response::new(request, RESULT_PARAMETER_ERROR);
@@ -1462,8 +1571,9 @@ impl Mib {
 
         /*
          * Class 309 becomes active for a UNI through a Class 310 reference. ACL rows
-         * describe downstream GEM, VLAN, and group ranges; upstream TCI and tag control
-         * describe Report/Leave tagging on the unicast GEM.
+         * describe downstream GEM, VLAN, and group ranges; the downstream TCI names
+         * the multicast VLAN unless it strips or passes tags; upstream TCI and tag
+         * control describe Report/Leave tagging on the unicast GEM.
          */
         for (&(class_id, _), subscriber) in &self.entities {
             if class_id != CLASS_MULTICAST_SUBSCRIBER_CONFIG {
@@ -1482,6 +1592,11 @@ impl Mib {
             else {
                 continue;
             };
+            collect_multicast_downstream_tci(
+                profile,
+                &mut snapshot.multicast_vlan_ids,
+                &mut snapshot.multicast_downstream_tag_controls,
+            );
             for index in [7u8, 8] {
                 let Some(table) = profile.attributes.get(&index) else {
                     continue;
@@ -1620,9 +1735,44 @@ fn collect_multicast_acl_vlan_id(row: &[u8], output: &mut BTreeSet<u16>) {
     }
 }
 
+fn collect_multicast_downstream_tci(
+    profile: &ManagedEntity,
+    vlan_ids: &mut BTreeSet<u16>,
+    tag_controls: &mut BTreeSet<u8>,
+) {
+    /*
+     * G.988 Class 309 attribute 16 is three bytes: the downstream IGMP and
+     * multicast tag control followed by the TCI, whose low 12 bits carry the VID.
+     * Codes 0 and 1 remove the tag, and 5..7 take the VID from the subscriber's
+     * multicast service package table, so only 2..4 name a VID on the wire.
+     */
+    let Some(attribute) = profile.attributes.get(&16) else {
+        return;
+    };
+    let Some(&tag_control) = attribute.value.first() else {
+        return;
+    };
+    if tag_control > 7 {
+        return;
+    }
+    tag_controls.insert(tag_control);
+    if !(2..=4).contains(&tag_control) {
+        return;
+    }
+    let Some(tci) = attribute.value.get(1..3).and_then(be_u16) else {
+        return;
+    };
+    let vlan_id = tci & 0x0fff;
+    if (1..=4094).contains(&vlan_id) {
+        vlan_ids.insert(vlan_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::config::{AuthMode, ONU_TYPE_HGU, ONU_TYPE_SBU, ONU_TYPE_SFU};
+    use crate::runtime::HostIdentity;
 
     fn empty_mib() -> Mib {
         Mib {
@@ -1634,10 +1784,112 @@ mod tests {
             table_snapshot: None,
             upload_snapshot: Vec::new(),
             onu_serial: [0; 8],
+            vendor_id_follows_serial: true,
             pending_master_session_key: None,
             attribute_value_changes: Vec::new(),
             enhanced_security: true,
         }
+    }
+
+    fn auth_mode_mib(loid: &[u8], mode: AuthMode) -> Mib {
+        let mut identity = IdentityConfig::default();
+        identity.loid = loid.to_vec();
+        identity.loid_password = b"secret".to_vec();
+        identity.auth_mode = mode;
+        Mib::from_identity(&identity)
+    }
+
+    #[test]
+    fn ctc_loid_authentication_is_offered_only_to_a_loid_operator() {
+        // An OLT that authenticates the registration ID must not find the ME at
+        // all, and neither must it find one carrying an empty LOID that only
+        // earns a loid-not-found.
+        for mib in [
+            auth_mode_mib(b"", AuthMode::Loid),
+            auth_mode_mib(b"", AuthMode::Password),
+            auth_mode_mib(b"stale-user", AuthMode::Password),
+        ] {
+            assert!(!mib
+                .entities
+                .contains_key(&(CLASS_CTC_LOID_AUTH, 0)));
+        }
+
+        let mib = auth_mode_mib(b"operator-user", AuthMode::Loid);
+        let entity = &mib.entities[&(CLASS_CTC_LOID_AUTH, 0)];
+        assert_eq!(entity.attributes[&1].value.len(), 4);
+        assert_eq!(entity.attributes[&2].value, fixed_width(b"operator-user", 24));
+        assert_eq!(entity.attributes[&3].value, fixed_width(b"secret", 12));
+    }
+
+    #[test]
+    fn an_unoffered_loid_authentication_is_invisible_to_the_olt() {
+        let mut mib = auth_mode_mib(b"", AuthMode::Password);
+        let content = [0u8];
+        let get = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 1,
+            message_type: 0x48,
+            action: ACTION_GET,
+            class_id: CLASS_CTC_LOID_AUTH,
+            entity_id: 0,
+            attribute_mask: 0xc000,
+            payload: &content,
+            content: &content,
+        };
+
+        assert_eq!(mib.dispatch(&get).result(), Some(RESULT_UNKNOWN_ME));
+
+        // The OMCI class table must not advertise the class either, while a LOID
+        // operator still gets both the instance and the advertised class.
+        assert!(!mib.entities[&(CLASS_OMCI, 0)].attributes[&1]
+            .table_rows
+            .contains_key(&CLASS_CTC_LOID_AUTH.to_be_bytes().to_vec()));
+
+        let loid_mib = auth_mode_mib(b"operator-user", AuthMode::Loid);
+        assert!(loid_mib.entities[&(CLASS_OMCI, 0)].attributes[&1]
+            .table_rows
+            .contains_key(&CLASS_CTC_LOID_AUTH.to_be_bytes().to_vec()));
+    }
+
+    #[test]
+    fn a_get_next_without_a_sequence_is_rejected_instead_of_panicking() {
+        let mut mib = empty_mib();
+        mib.insert(
+            CLASS_MULTICAST_OPERATIONS_PROFILE,
+            5,
+            Mib::dynamic_entity(CLASS_MULTICAST_OPERATIONS_PROFILE, &[0u8; 26])
+                .expect("valid multicast profile"),
+        );
+
+        /* Reading a table attribute arms the snapshot that GET-NEXT walks. */
+        let empty = [0u8];
+        let mask = attribute_bit(7).expect("table attributes have a bit");
+        let get = Request {
+            encoding: super::super::protocol::Encoding::Extended,
+            tci: 1,
+            message_type: 0x48,
+            action: ACTION_GET,
+            class_id: CLASS_MULTICAST_OPERATIONS_PROFILE,
+            entity_id: 5,
+            attribute_mask: mask,
+            payload: &empty,
+            content: &empty,
+        };
+        assert_eq!(mib.dispatch(&get).result(), Some(RESULT_SUCCESS));
+
+        /* An extended frame may declare two payload bytes, leaving no sequence. */
+        let next = Request {
+            encoding: super::super::protocol::Encoding::Extended,
+            tci: 1,
+            message_type: 0x4a,
+            action: ACTION_GET_NEXT,
+            class_id: CLASS_MULTICAST_OPERATIONS_PROFILE,
+            entity_id: 5,
+            attribute_mask: mask,
+            payload: &empty,
+            content: &[],
+        };
+        assert_eq!(mib.dispatch(&next).result(), Some(RESULT_PARAMETER_ERROR));
     }
 
     #[test]
@@ -1737,6 +1989,187 @@ mod tests {
         );
     }
 
+    /*
+     * The equipment ID attribute of ONU2-G carries the model name when one is
+     * configured. It must never end up empty: an ONU that advertises a blank
+     * model name is reported as broken by OLT inventory collection, so an
+     * unset model falls back to the equipment ID.
+     */
+    #[test]
+    fn the_model_name_is_reported_as_the_equipment_id() {
+        let mut identity = IdentityConfig {
+            equipment_id: b"EQID".to_vec(),
+            model: b"MY-MODEL".to_vec(),
+            ..IdentityConfig::default()
+        };
+        let mut mib = Mib::from_identity(&identity);
+
+        assert_eq!(
+            mib.entities[&(CLASS_ONU2_G, 0)].attributes[&1].value,
+            fixed_width(b"MY-MODEL", 20)
+        );
+
+        // An unset model keeps the equipment ID instead of advertising blanks.
+        identity.model = Vec::new();
+        let mut mib = Mib::from_identity(&identity);
+
+        assert_eq!(
+            mib.entities[&(CLASS_ONU2_G, 0)].attributes[&1].value,
+            fixed_width(b"EQID", 20)
+        );
+    }
+
+    /*
+     * The driver latches the registration identity when the line opens, which
+     * is after this agent built its MIB, so the first identity may carry the
+     * vendor placeholder. Attribute 1 is the vendor bytes of the serial number
+     * attribute 3 carries, so it has to follow it when the serial number
+     * arrives.
+     */
+    #[test]
+    fn the_vendor_id_follows_a_serial_number_that_arrives_later() {
+        let mut identity = IdentityConfig::default();
+        identity.adopt_system_identity(&HostIdentity::default());
+        let mut mib = Mib::from_identity(&identity);
+
+        assert_eq!(
+            mib.entities[&(CLASS_ONU_G, 0)].attributes[&1].value,
+            fixed_width(b"OWRT", 4)
+        );
+
+        mib.set_onu_serial(*b"ZTEG\x10\x50\x2e\x88");
+
+        assert_eq!(
+            mib.entities[&(CLASS_ONU_G, 0)].attributes[&1].value,
+            b"ZTEG"
+        );
+        assert_eq!(
+            mib.entities[&(CLASS_ONU_G, 0)].attributes[&3].value,
+            b"ZTEG\x10\x50\x2e\x88"
+        );
+    }
+
+    #[test]
+    fn a_configured_vendor_id_does_not_follow_the_serial_number() {
+        // A vendor ID the configuration names is a decision, not a derived
+        // value: the line reports it as it stands.
+        let identity = IdentityConfig {
+            vendor_id: b"ABCD".to_vec(),
+            vendor_id_configured: true,
+            ..IdentityConfig::default()
+        };
+        let mut mib = Mib::from_identity(&identity);
+
+        mib.set_onu_serial(*b"ZTEG\x10\x50\x2e\x88");
+
+        assert_eq!(
+            mib.entities[&(CLASS_ONU_G, 0)].attributes[&1].value,
+            fixed_width(b"ABCD", 4)
+        );
+    }
+
+    #[test]
+    fn the_onu_type_does_not_reach_the_vendor_product_code() {
+        // ONU2-G attribute 3 is the vendor product code, which says nothing about
+        // the ONU class. The class travels in the carrier capability ME, so
+        // changing it must not move this field.
+        for onu_type in [ONU_TYPE_SFU, ONU_TYPE_HGU, ONU_TYPE_SBU] {
+            let identity = IdentityConfig {
+                onu_type,
+                ..IdentityConfig::default()
+            };
+            let mib = Mib::from_identity(&identity);
+
+            assert_eq!(
+                mib.entities[&(CLASS_ONU2_G, 0)].attributes[&3].value,
+                vec![0x00, 0x00]
+            );
+        }
+    }
+
+    #[test]
+    fn the_onu_type_reaches_each_carrier_capability_me() {
+        // The class, the operator identity and the spec version all land on the
+        // capability ME, in the attribute order both carrier specs use.
+        for (carrier, class_id, operator_id, spec_version) in [
+            (CarrierProfile::Ctc, CLASS_CTC_ONU_CAPABILITY, b"CTC", 0u8),
+            (CarrierProfile::Cuc, CLASS_CUC_ONU_CAPABILITY, b"CUC", 3u8),
+        ] {
+            let identity = IdentityConfig {
+                carrier,
+                onu_type: ONU_TYPE_SBU,
+                ..IdentityConfig::default()
+            };
+            let mib = Mib::from_identity(&identity);
+            let entity = &mib.entities[&(class_id, 0)];
+
+            assert_eq!(entity.attributes[&1].value, fixed_width(operator_id, 4));
+            assert_eq!(entity.attributes[&2].value, vec![spec_version]);
+            assert_eq!(entity.attributes[&3].value, vec![ONU_TYPE_SBU]);
+            assert_eq!(
+                entity.attributes[&4].value,
+                vec![ONU_TX_POWER_CONTROL_NONE]
+            );
+        }
+    }
+
+    #[test]
+    fn the_carrier_profile_decides_which_capability_me_exists() {
+        // The MIB and the class table an OLT reads during MIB upload have to
+        // agree: every offered class is there, and no other one is.
+        for (carrier, offered) in [
+            (
+                CarrierProfile::Auto,
+                vec![CLASS_CTC_ONU_CAPABILITY, CLASS_CUC_ONU_CAPABILITY],
+            ),
+            (CarrierProfile::Ctc, vec![CLASS_CTC_ONU_CAPABILITY]),
+            (CarrierProfile::Cuc, vec![CLASS_CUC_ONU_CAPABILITY]),
+            (CarrierProfile::Cmcc, Vec::new()),
+        ] {
+            let identity = IdentityConfig {
+                carrier,
+                ..IdentityConfig::default()
+            };
+            let mib = Mib::from_identity(&identity);
+            let class_table = &mib.entities[&(CLASS_OMCI, 0)].attributes[&1].table_rows;
+
+            for class_id in [CLASS_CTC_ONU_CAPABILITY, CLASS_CUC_ONU_CAPABILITY] {
+                assert_eq!(
+                    mib.entities.contains_key(&(class_id, 0)),
+                    offered.contains(&class_id)
+                );
+                assert_eq!(
+                    class_table.contains_key(&class_id.to_be_bytes().to_vec()),
+                    offered.contains(&class_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_capability_me_of_another_carrier_reads_as_unknown() {
+        // A carrier line must not expose another carrier's class: an OLT that
+        // asks for it has to see an unknown ME rather than an empty instance.
+        let mut mib = Mib::from_identity(&IdentityConfig {
+            carrier: CarrierProfile::Ctc,
+            ..IdentityConfig::default()
+        });
+        let content = [0u8; 2];
+        let get = Request {
+            encoding: super::super::protocol::Encoding::Baseline,
+            tci: 1,
+            message_type: 0x0a,
+            action: ACTION_GET,
+            class_id: CLASS_CUC_ONU_CAPABILITY,
+            entity_id: 0,
+            attribute_mask: 0x8000,
+            payload: &content,
+            content: &content,
+        };
+
+        assert_eq!(mib.dispatch(&get).result(), Some(RESULT_UNKNOWN_ME));
+    }
+
     #[test]
     fn compatibility_profile_disables_enhanced_security() {
         let identity = IdentityConfig {
@@ -1769,7 +2202,7 @@ mod tests {
             payload: &content,
             content: &content,
         };
-        assert_eq!(mib.dispatch(&set).result(), Some(RESULT_SUCCESS));
+        assert_eq!(mib.dispatch(&set).result(), Some(RESULT_UNKNOWN_ME));
     }
 
     #[test]
@@ -2015,6 +2448,51 @@ mod tests {
         assert_eq!(
             mib.provisioning_snapshot().multicast_vlan_ids,
             BTreeSet::from([80])
+        );
+    }
+
+    #[test]
+    fn subscriber_profile_reports_multicast_downstream_tagging() {
+        let mut mib = empty_mib();
+
+        /* Attribute 16 replaces the tag with TCI 0x0388, which carries VLAN 904. */
+        let mut replacing =
+            Mib::dynamic_entity(CLASS_MULTICAST_OPERATIONS_PROFILE, &[0u8; 26])
+                .expect("valid multicast profile");
+        replacing
+            .attributes
+            .get_mut(&16)
+            .expect("downstream IGMP and multicast TCI")
+            .value = vec![0x03, 0x03, 0x88];
+        mib.insert(CLASS_MULTICAST_OPERATIONS_PROFILE, 5, replacing);
+
+        /* Stripping the outer tag removes the tag, so its TCI names no VLAN. */
+        let mut stripping =
+            Mib::dynamic_entity(CLASS_MULTICAST_OPERATIONS_PROFILE, &[0u8; 26])
+                .expect("valid multicast profile");
+        stripping
+            .attributes
+            .get_mut(&16)
+            .expect("downstream IGMP and multicast TCI")
+            .value = vec![0x01, 0x00, 0x05];
+        mib.insert(CLASS_MULTICAST_OPERATIONS_PROFILE, 6, stripping);
+
+        for profile_id in [5u16, 6] {
+            let mut payload = vec![0; 10];
+            payload[1..3].copy_from_slice(&profile_id.to_be_bytes());
+            mib.insert(
+                CLASS_MULTICAST_SUBSCRIBER_CONFIG,
+                profile_id,
+                Mib::dynamic_entity(CLASS_MULTICAST_SUBSCRIBER_CONFIG, &payload)
+                    .expect("valid subscriber config"),
+            );
+        }
+
+        let snapshot = mib.provisioning_snapshot();
+        assert_eq!(snapshot.multicast_vlan_ids, BTreeSet::from([904]));
+        assert_eq!(
+            snapshot.multicast_downstream_tag_controls,
+            BTreeSet::from([1, 3])
         );
     }
 
